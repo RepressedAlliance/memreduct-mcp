@@ -44,6 +44,9 @@ $memCounters = @{
   available = [System.Diagnostics.PerformanceCounter]::new('Memory', 'Available MBytes')
   committed = [System.Diagnostics.PerformanceCounter]::new('Memory', 'Committed Bytes')
   limit     = [System.Diagnostics.PerformanceCounter]::new('Memory', 'Commit Limit')
+  nonpaged  = [System.Diagnostics.PerformanceCounter]::new('Memory', 'Pool Nonpaged Bytes')
+  paged     = [System.Diagnostics.PerformanceCounter]::new('Memory', 'Pool Paged Bytes')
+  cache     = [System.Diagnostics.PerformanceCounter]::new('Memory', 'Cache Bytes')
 }
 $totalMB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1MB)
 
@@ -52,6 +55,9 @@ function Get-SystemMemory {
     availableMB = [int]$memCounters.available.NextValue()
     committedMB = [math]::Round($memCounters.committed.NextValue() / 1MB)
     commitLimitMB = [math]::Round($memCounters.limit.NextValue() / 1MB)
+    poolNonpagedMB = [math]::Round($memCounters.nonpaged.NextValue() / 1MB)
+    poolPagedMB = [math]::Round($memCounters.paged.NextValue() / 1MB)
+    cacheMB = [math]::Round($memCounters.cache.NextValue() / 1MB)
   }
 }
 
