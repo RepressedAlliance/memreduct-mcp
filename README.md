@@ -20,19 +20,22 @@ This project does not include Mem Reduct. Mem Reduct is GPL-3.0 software by Henr
 
 ## When it cleans
 
-Agents can't feel memory pressure, and written guidance alone isn't enough: in a 14-hour video job, an agent with this server's instructions never cleaned on its own, while the PC spent 75 minutes under 1 GB available. So in Claude Code the plugin also ships hooks, which run at each agent step:
+High memory use is not a problem while the PC is working: programs use what they need, and a clean during heavy work only makes them read it back. A month of measurements on a 16 GB PC showed exactly that: cleans during heavy work freed a median 1.3 GB, of which 55 MB was still free five minutes later. Cleaning pays off when memory is held by processes that are doing nothing, such as idle agent sessions or finished jobs that never exited, and when you are away from the PC.
+
+So in Claude Code the plugin ships hooks that run at each agent step, and clean only when memory is about to be needed **and** idle processes hold enough of it (at least 6% of RAM, measured as processes whose CPU time didn't move over 4 seconds):
 
 | Moment | What happens |
 |---|---|
-| Before heavy work (subagents, workflows, background jobs, builds, renders), under 25% available | Cleans first. Measured gains fade within minutes under load, so this is the moment that counts. |
-| A tool fails with an out-of-memory error (not GPU memory) | Cleans and tells the agent a retry is reasonable. |
-| Under 15% for at least 30 seconds | Tells the agent the figures and the largest processes. Once per session, again after recovery or after 15 minutes. |
-| Under 6% | Cleans at the next step. |
-| Low again within 5 minutes of a clean | Doesn't clean again. Tells the agent the clean didn't hold, so it should lower parallelism, wait, or tell you. |
+| Before heavy work (subagents, workflows, background jobs, builds, renders), under 25% available | Cleans if idle processes hold enough; otherwise stays quiet. |
+| Under 6% available, at any step | Cleans if idle processes hold enough; otherwise tells the agent the memory is in active use, so it can lower parallelism if it needs more. |
+| A tool fails with an out-of-memory error (not GPU memory) | Same, and tells the agent a retry is reasonable after a clean. |
+| A clean didn't last (most of the gain gone within minutes), freed nothing, or wasn't confirmed | No more cleans for 30 minutes (10 if unconfirmed). |
 
-All sessions share one lock and cooldown. Hooks only run while an agent is working, so for the hours when none is, also set Mem Reduct's own *clean when usage is above* to about 92%.
+There are no reminders for memory that is merely high. All sessions share one lock and cooldown. Set `MEMREDUCT_MCP_NEED_PCT`, `MEMREDUCT_MCP_CRITICAL_PCT` or `MEMREDUCT_MCP_IDLE_MIN_PCT` to change the thresholds, and `MEMREDUCT_MCP_HOOKS=off` to turn the hooks off. What the hooks did is logged to `%USERPROFILE%\.memreduct-mcp\hook-log.jsonl` (memory figures, tool names and session ids only).
 
-Set `MEMREDUCT_MCP_NEED_PCT`, `MEMREDUCT_MCP_WARN_PCT`, `MEMREDUCT_MCP_CRITICAL_PCT` or `MEMREDUCT_MCP_REARM_PCT` to change the thresholds, and `MEMREDUCT_MCP_HOOKS=off` to turn the hooks off. What the hooks did is logged to `%USERPROFILE%\.memreduct-mcp\hook-log.jsonl` (memory figures, tool names and session ids only).
+Hooks only run while an agent works. For the time you're away, [tools/agent-ram-monitor](tools/agent-ram-monitor) can clean once when nobody has used the keyboard or mouse for 10 minutes, the CPU is mostly idle and available RAM is under 25%.
+
+**Turn off Mem Reduct's own automatic cleaning** (*clean when usage is above* and *clean every N minutes*) when you use this. When part of the memory can't be freed (drivers and the kernel can hold several GB), usage stays above Mem Reduct's threshold and it cleans again and again: on the test PC it cleaned 16,549 times in one day, which makes everything slower.
 
 Other clients get the tools and the server's instructions, and no hooks yet, so whether the agent cleans on its own is up to the agent.
 

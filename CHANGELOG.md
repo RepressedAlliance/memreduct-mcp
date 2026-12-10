@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0 (unreleased)
+
+A month of hook data showed that cleaning whenever memory ran low did not help: it mostly fired during heavy work, where a median 1.3 GB gain was down to 55 MB five minutes later, and the time under 1 GB available did not drop. High memory use while the PC works is fine; memory held by idle processes is what to free.
+
+- Hooks clean only when idle processes (no CPU time over 4 seconds) hold at least 6% of RAM. Before heavy work they otherwise stay quiet; at the critical level they tell the agent the memory is in active use.
+- No more reminders for memory that is merely high.
+- After a clean that didn't last, freed nothing or wasn't confirmed, hooks back off for 30 (or 10) minutes instead of retrying at every step.
+- The hotkey is pressed with SendKeys, which needs no compiling: Add-Type failed in about one press in five under memory pressure.
+- The agent RAM monitor can clean once when you're away (10 minutes without input, CPU under 25%, under 25% available), checks whether that clean lasted, and backs off for 2 hours if it didn't. It no longer double counts Mem Reduct's cleans, reads only the end of Mem Reduct's log, and records CPU use and input idle time.
+- README: turn off Mem Reduct's own automatic cleaning; with memory it can't free, it cleaned 16,549 times in one day on the test PC.
+
 ## 0.2.2 (unreleased)
 
 - A clean under heavy memory pressure takes over 20 seconds; the wait for Mem Reduct's confirmation is now 45 seconds, so a clean that worked is no longer reported as failed.
