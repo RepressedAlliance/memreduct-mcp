@@ -26,7 +26,8 @@ export async function performClean(by) {
     updateState((s) => { s.pressAt = Date.now(); s.by = by; });
     const result = await triggerClean();
     if (!result.triggered) return { status: 'not-ready', setup: result.status, beforeMB };
-    updateState((s) => { s.lastClean = Date.now(); });
+    // beforeMB/afterMB let the hooks check later whether this clean held.
+    updateState((s) => { s.lastClean = Date.now(); s.beforeMB = beforeMB; s.afterMB = undefined; });
     if (!result.confirmed) return { status: 'unconfirmed', hint: result.hint, hotkey: result.hotkey, beforeMB };
     await new Promise((r) => setTimeout(r, 1500)); // let freed pages settle before measuring
     const afterMB = availableMB();

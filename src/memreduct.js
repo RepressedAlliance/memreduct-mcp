@@ -124,6 +124,34 @@ export async function setupStatus() {
   };
 }
 
+// SendKeys needs no compiling, so it is fast and still works when memory is nearly gone;
+// Add-Type compiles C# on every call and failed in about one press in five under pressure.
+function sendKeysText(hk) {
+  let key = null;
+  if (hk.vk >= 0x70 && hk.vk <= 0x87) key = `{F${hk.vk - 0x6f}}`;
+  else if ((hk.vk >= 0x30 && hk.vk <= 0x39) || (hk.vk >= 0x41 && hk.vk <= 0x5a)) key = String.fromCharCode(hk.vk).toLowerCase();
+  if (!key) return null;
+  return `${hk.ctrl ? '^' : ''}${hk.alt ? '%' : ''}${hk.shift ? '+' : ''}${key}`;
+}
+
+async function pressHotkey(hk) {
+  const keys = sendKeysText(hk);
+  if (keys) {
+    try {
+      await powershell(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('${keys}')`);
+      return;
+    } catch {
+      // fall back to keybd_event below
+    }
+  }
+  const down = [hk.ctrl && 0x11, hk.alt && 0x12, hk.shift && 0x10, hk.vk].filter(Boolean);
+  const press = down.map((k) => `[MemReductMcp.K]::keybd_event(${k},0,0,[UIntPtr]::Zero)`).join(';');
+  const release = [...down].reverse().map((k) => `[MemReductMcp.K]::keybd_event(${k},0,2,[UIntPtr]::Zero)`).join(';');
+  await powershell(
+    "Add-Type -Namespace MemReductMcp -Name K -MemberDefinition '[System.Runtime.InteropServices.DllImport(\"user32.dll\")] public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIntPtr extra);';"
+    + `${press};${release}`);
+}
+
 /**
  * Press Mem Reduct's clean hotkey, then wait until Mem Reduct records a new
  * StatisticLastReduct timestamp in its ini (it writes one after every clean). A clean
@@ -133,12 +161,7 @@ export async function triggerClean(timeoutMs = 45000) {
   const status = await setupStatus();
   if (!status.ready) return { triggered: false, status };
   const hk = decodeHotkey(Number(readIni(status.iniPath).HotkeyClean ?? DEFAULT_HOTKEY));
-  const down = [hk.ctrl && 0x11, hk.alt && 0x12, hk.shift && 0x10, hk.vk].filter(Boolean);
-  const press = down.map((k) => `[MemReductMcp.K]::keybd_event(${k},0,0,[UIntPtr]::Zero)`).join(';');
-  const release = [...down].reverse().map((k) => `[MemReductMcp.K]::keybd_event(${k},0,2,[UIntPtr]::Zero)`).join(';');
-  await powershell(
-    "Add-Type -Namespace MemReductMcp -Name K -MemberDefinition '[System.Runtime.InteropServices.DllImport(\"user32.dll\")] public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIntPtr extra);';"
-    + `${press};${release}`);
+  await pressHotkey(hk);
   const before = status.lastCleanUnix;
   const logBefore = status.resultLogging ? JSON.stringify(lastLoggedClean(status.iniPath)) : null;
   const deadline = Date.now() + timeoutMs;

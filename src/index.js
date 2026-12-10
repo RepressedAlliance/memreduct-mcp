@@ -7,7 +7,7 @@ import { availableMB, COOLDOWN_SECONDS, performClean } from './clean.js';
 import { setupStatus } from './memreduct.js';
 import { memoryStatus } from './memory.js';
 
-const VERSION = '0.2.2';
+const VERSION = '0.3.0';
 
 const NOTE = 'Cleaning frees physical RAM for a while (working sets, standby and modified lists). '
   + 'Programs read trimmed pages back when they use them, so it does not make the PC faster in general. '
@@ -74,7 +74,7 @@ const INSTRUCTIONS = 'Frees physical RAM on Windows through the user\'s running 
   + '(1) before work that needs a lot of memory (builds, model inference, renders, many parallel agents or subagents), call memory_status and, if available RAM is short, clean_memory with needed_mb set to what the job needs; '
   + '(2) after a step fails with out-of-memory, "low virtual memory" or similar errors, or when commands slow down or time out while available RAM is low, clean once and retry once. '
   + 'Do not clean on a schedule or repeatedly: there is a cooldown, and programs read trimmed pages back from disk. '
-  + 'If memory is holding you back, try a clean before lowering parallelism. Tell the user available RAM before and after. If clean_memory reports setup problems, relay them; never elevate or change Mem Reduct\'s settings.';
+  + 'High memory use by programs that are working is normal and cleaning it does not last; a clean helps when idle processes (finished jobs, idle sessions) hold the memory. Tell the user available RAM before and after. If clean_memory reports setup problems, relay them; never elevate or change Mem Reduct\'s settings.';
 
 const server = new Server({ name: 'memreduct-mcp', version: VERSION }, { capabilities: { tools: {} }, instructions: INSTRUCTIONS });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));

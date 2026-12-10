@@ -17145,16 +17145,34 @@ async function setupStatus() {
     problems
   };
 }
-async function triggerClean(timeoutMs = 45e3) {
-  const status = await setupStatus();
-  if (!status.ready) return { triggered: false, status };
-  const hk = decodeHotkey(Number(readIni(status.iniPath).HotkeyClean ?? DEFAULT_HOTKEY));
+function sendKeysText(hk) {
+  let key = null;
+  if (hk.vk >= 112 && hk.vk <= 135) key = `{F${hk.vk - 111}}`;
+  else if (hk.vk >= 48 && hk.vk <= 57 || hk.vk >= 65 && hk.vk <= 90) key = String.fromCharCode(hk.vk).toLowerCase();
+  if (!key) return null;
+  return `${hk.ctrl ? "^" : ""}${hk.alt ? "%" : ""}${hk.shift ? "+" : ""}${key}`;
+}
+async function pressHotkey(hk) {
+  const keys = sendKeysText(hk);
+  if (keys) {
+    try {
+      await powershell(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('${keys}')`);
+      return;
+    } catch {
+    }
+  }
   const down = [hk.ctrl && 17, hk.alt && 18, hk.shift && 16, hk.vk].filter(Boolean);
   const press = down.map((k) => `[MemReductMcp.K]::keybd_event(${k},0,0,[UIntPtr]::Zero)`).join(";");
   const release = [...down].reverse().map((k) => `[MemReductMcp.K]::keybd_event(${k},0,2,[UIntPtr]::Zero)`).join(";");
   await powershell(
     `Add-Type -Namespace MemReductMcp -Name K -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIntPtr extra);';${press};${release}`
   );
+}
+async function triggerClean(timeoutMs = 45e3) {
+  const status = await setupStatus();
+  if (!status.ready) return { triggered: false, status };
+  const hk = decodeHotkey(Number(readIni(status.iniPath).HotkeyClean ?? DEFAULT_HOTKEY));
+  await pressHotkey(hk);
   const before = status.lastCleanUnix;
   const logBefore = status.resultLogging ? JSON.stringify(lastLoggedClean(status.iniPath)) : null;
   const deadline = Date.now() + timeoutMs;
@@ -17261,6 +17279,8 @@ async function performClean(by) {
     if (!result.triggered) return { status: "not-ready", setup: result.status, beforeMB };
     updateState((s) => {
       s.lastClean = Date.now();
+      s.beforeMB = beforeMB;
+      s.afterMB = void 0;
     });
     if (!result.confirmed) return { status: "unconfirmed", hint: result.hint, hotkey: result.hotkey, beforeMB };
     await new Promise((r) => setTimeout(r, 1500));
@@ -17291,7 +17311,7 @@ async function memoryStatus() {
 }
 
 // src/index.js
-var VERSION = "0.2.2";
+var VERSION = "0.3.0";
 var NOTE = "Cleaning frees physical RAM for a while (working sets, standby and modified lists). Programs read trimmed pages back when they use them, so it does not make the PC faster in general. Use it right before a memory-hungry task, not as routine maintenance.";
 var tools = [
   {
@@ -17342,7 +17362,7 @@ var handlers = {
   clean_memory: (args) => cleanMemory(args),
   memreduct_setup_check: () => setupStatus()
 };
-var INSTRUCTIONS = `Frees physical RAM on Windows through the user's running Mem Reduct. Use it on your own, without asking first: (1) before work that needs a lot of memory (builds, model inference, renders, many parallel agents or subagents), call memory_status and, if available RAM is short, clean_memory with needed_mb set to what the job needs; (2) after a step fails with out-of-memory, "low virtual memory" or similar errors, or when commands slow down or time out while available RAM is low, clean once and retry once. Do not clean on a schedule or repeatedly: there is a cooldown, and programs read trimmed pages back from disk. If memory is holding you back, try a clean before lowering parallelism. Tell the user available RAM before and after. If clean_memory reports setup problems, relay them; never elevate or change Mem Reduct's settings.`;
+var INSTRUCTIONS = `Frees physical RAM on Windows through the user's running Mem Reduct. Use it on your own, without asking first: (1) before work that needs a lot of memory (builds, model inference, renders, many parallel agents or subagents), call memory_status and, if available RAM is short, clean_memory with needed_mb set to what the job needs; (2) after a step fails with out-of-memory, "low virtual memory" or similar errors, or when commands slow down or time out while available RAM is low, clean once and retry once. Do not clean on a schedule or repeatedly: there is a cooldown, and programs read trimmed pages back from disk. High memory use by programs that are working is normal and cleaning it does not last; a clean helps when idle processes (finished jobs, idle sessions) hold the memory. Tell the user available RAM before and after. If clean_memory reports setup problems, relay them; never elevate or change Mem Reduct's settings.`;
 var server = new Server({ name: "memreduct-mcp", version: VERSION }, { capabilities: { tools: {} }, instructions: INSTRUCTIONS });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
 server.setRequestHandler(CallToolRequestSchema, async (req) => {

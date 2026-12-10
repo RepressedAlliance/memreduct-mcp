@@ -107,16 +107,34 @@ async function setupStatus() {
     problems
   };
 }
-async function triggerClean(timeoutMs = 45e3) {
-  const status = await setupStatus();
-  if (!status.ready) return { triggered: false, status };
-  const hk = decodeHotkey(Number(readIni(status.iniPath).HotkeyClean ?? DEFAULT_HOTKEY));
+function sendKeysText(hk) {
+  let key = null;
+  if (hk.vk >= 112 && hk.vk <= 135) key = `{F${hk.vk - 111}}`;
+  else if (hk.vk >= 48 && hk.vk <= 57 || hk.vk >= 65 && hk.vk <= 90) key = String.fromCharCode(hk.vk).toLowerCase();
+  if (!key) return null;
+  return `${hk.ctrl ? "^" : ""}${hk.alt ? "%" : ""}${hk.shift ? "+" : ""}${key}`;
+}
+async function pressHotkey(hk) {
+  const keys = sendKeysText(hk);
+  if (keys) {
+    try {
+      await powershell(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('${keys}')`);
+      return;
+    } catch {
+    }
+  }
   const down = [hk.ctrl && 17, hk.alt && 18, hk.shift && 16, hk.vk].filter(Boolean);
   const press = down.map((k) => `[MemReductMcp.K]::keybd_event(${k},0,0,[UIntPtr]::Zero)`).join(";");
   const release = [...down].reverse().map((k) => `[MemReductMcp.K]::keybd_event(${k},0,2,[UIntPtr]::Zero)`).join(";");
   await powershell(
     `Add-Type -Namespace MemReductMcp -Name K -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIntPtr extra);';${press};${release}`
   );
+}
+async function triggerClean(timeoutMs = 45e3) {
+  const status = await setupStatus();
+  if (!status.ready) return { triggered: false, status };
+  const hk = decodeHotkey(Number(readIni(status.iniPath).HotkeyClean ?? DEFAULT_HOTKEY));
+  await pressHotkey(hk);
   const before = status.lastCleanUnix;
   const logBefore = status.resultLogging ? JSON.stringify(lastLoggedClean(status.iniPath)) : null;
   const deadline = Date.now() + timeoutMs;
@@ -231,6 +249,8 @@ async function performClean(by) {
     if (!result.triggered) return { status: "not-ready", setup: result.status, beforeMB };
     updateState((s) => {
       s.lastClean = Date.now();
+      s.beforeMB = beforeMB;
+      s.afterMB = void 0;
     });
     if (!result.confirmed) return { status: "unconfirmed", hint: result.hint, hotkey: result.hotkey, beforeMB };
     await new Promise((r) => setTimeout(r, 1500));
@@ -244,20 +264,27 @@ async function performClean(by) {
   }
 }
 
-// src/memory.js
+// src/idle.js
+var SAMPLE_SECONDS = 4;
 var SCRIPT = `
-$os = Get-CimInstance Win32_OperatingSystem
-$top = Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 8 |
-  ForEach-Object { [pscustomobject]@{ name = $_.ProcessName; pid = $_.Id; workingSetMB = [math]::Round($_.WorkingSet64 / 1MB) } }
-[pscustomobject]@{
-  totalMB = [math]::Round($os.TotalVisibleMemorySize / 1KB)
-  availableMB = [math]::Round((Get-Counter '\\Memory\\Available MBytes').CounterSamples[0].CookedValue)
-  commitLimitMB = [math]::Round($os.TotalVirtualMemorySize / 1KB)
-  commitUsedMB = [math]::Round(($os.TotalVirtualMemorySize - $os.FreeVirtualMemory) / 1KB)
-  topProcesses = @($top)
-} | ConvertTo-Json -Depth 3 -Compress`;
-async function memoryStatus() {
-  return JSON.parse(await powershell(SCRIPT));
+$a = @{}; foreach ($p in Get-Process) { try { $a[$p.Id] = $p.TotalProcessorTime.TotalSeconds } catch { } }
+Start-Sleep -Seconds ${SAMPLE_SECONDS}
+$idle = 0; $active = 0; $names = @{}
+foreach ($p in Get-Process) {
+  $ws = $p.WorkingSet64; if ($ws -lt 30MB -or $p.Id -eq $PID) { continue }
+  $cpu = $null; try { $cpu = $p.TotalProcessorTime.TotalSeconds } catch { }
+  if ($null -ne $cpu -and $a.ContainsKey($p.Id) -and ($cpu - $a[$p.Id]) -lt 0.05) {
+    $idle += $ws; $names[$p.ProcessName] = $names[$p.ProcessName] + $ws
+  } else { $active += $ws }
+}
+$top = $names.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 3 | ForEach-Object { '{0} {1:N1} GB' -f $_.Key, ($_.Value / 1GB) }
+[pscustomobject]@{ idleMB = [math]::Round($idle / 1MB); activeMB = [math]::Round($active / 1MB); topIdle = @($top) } | ConvertTo-Json -Compress`;
+async function estimateIdle() {
+  try {
+    return JSON.parse(await powershell(SCRIPT, 3e4));
+  } catch {
+    return null;
+  }
 }
 
 // src/policy.js
@@ -267,21 +294,18 @@ var num = (name, fallback) => {
 };
 var defaults = () => ({
   needPct: num("MEMREDUCT_MCP_NEED_PCT", 25),
-  // clean before heavy work below this
-  warnPct: num("MEMREDUCT_MCP_WARN_PCT", 15),
-  // remind the agent below this
+  // before heavy work below this, consider a clean
   criticalPct: num("MEMREDUCT_MCP_CRITICAL_PCT", 6),
-  // clean at the next step below this
-  rearmPct: num("MEMREDUCT_MCP_REARM_PCT", 25),
-  // remind again only after recovering above this
-  repeatMinutes: 15,
-  // or after this long, if memory stays low
+  // at any step below this, consider a clean
+  idleMinPct: num("MEMREDUCT_MCP_IDLE_MIN_PCT", 6),
+  // clean only if idle processes hold this much
+  idleMinMB: 800,
   holdMinutes: 5,
-  // low again within this long after a clean: the clean did not hold
-  debounceSeconds: 30,
-  // available RAM swings by gigabytes in seconds; ignore brief dips
-  observationGapMinutes: 5
-  // a low reading this old says nothing about now
+  // no second clean this soon
+  backoffMinutes: 30,
+  // after a clean that didn't hold or freed nothing
+  repeatMinutes: 15
+  // reminders per session at most this often
 });
 var HEAVY_TOOLS = /^(Agent|Task|Workflow)$|^mcp__.*start_process$/;
 var SHELL_TOOLS = /^(Bash|PowerShell)$/;
@@ -312,62 +336,62 @@ function isMemoryError(text) {
 }
 function decide({ event, toolName, toolInput, error, availMB, totalMB, now, session, state }, config = defaults()) {
   const pct = availMB / totalMB * 100;
-  const recentClean = now - (state.lastClean ?? 0) < config.holdMinutes * 6e4;
-  const none = (next2 = state) => ({ action: "none", state: next2 });
+  let next = state;
+  const sinceClean = now - (state.lastClean ?? 0);
+  if (state.lastClean && state.heldChecked !== state.lastClean && sinceClean >= 2 * 6e4 && sinceClean <= 15 * 6e4 && Number.isFinite(state.beforeMB) && Number.isFinite(state.afterMB)) {
+    const kept = availMB - state.beforeMB;
+    const gained = state.afterMB - state.beforeMB;
+    next = { ...state, heldChecked: state.lastClean };
+    if (gained > 0 && kept < gained * 0.3) next.backoffUntil = now + config.backoffMinutes * 6e4;
+  }
+  const blocked = sinceClean < config.holdMinutes * 6e4 || now < (next.backoffUntil ?? 0);
+  const result = (action, kind) => ({ action, kind, state: next });
   if (event === "PostToolUseFailure") {
-    if (!isMemoryError(error)) return none();
-    return recentClean ? { action: "remind", kind: "oom-did-not-hold", state } : { action: "clean", kind: "after-oom", state };
+    if (!isMemoryError(error)) return result("none");
+    return blocked ? result("remind", "oom-recent") : result("check", "after-oom");
   }
   if (event === "PreToolUse") {
-    if (!isHeavy(toolName, toolInput) || pct >= config.needPct) return none();
-    if (!recentClean) return { action: "clean", kind: "before-job", state };
-    if (pct >= config.warnPct) return none();
-  } else if (pct < config.criticalPct && !recentClean) {
-    return { action: "clean", kind: "critical", state };
+    if (!isHeavy(toolName, toolInput) || pct >= config.needPct || blocked) return result("none");
+    return result("check", "before-job");
   }
-  if (pct >= config.warnPct) {
-    if (!state.lowSince && (pct < config.rearmPct || state.recovered)) return none();
-    const next2 = { ...state, lastLowAt: void 0, lowSince: void 0 };
-    if (pct >= config.rearmPct) {
-      next2.recovered = true;
-      next2.rearmAt = now;
-    }
-    return none(next2);
-  }
-  const lastObservation = state.lastLowAt ?? 0;
-  const lowSince = state.lowSince && now - lastObservation < config.observationGapMinutes * 6e4 ? state.lowSince : now;
-  const next = { ...state, lowSince, lastLowAt: now, recovered: false };
-  const urgent = pct < config.criticalPct || event === "PreToolUse";
-  if (!urgent && now - lowSince < config.debounceSeconds * 1e3) return none(next);
-  const lastWarn = state.sessions?.[session]?.lastWarn ?? 0;
-  const armed = lastWarn < (state.rearmAt ?? 0);
-  if (!armed && lastWarn && now - lastWarn < config.repeatMinutes * 6e4) return none(next);
+  if (pct >= config.criticalPct) return result("none");
+  return blocked ? result("remind", "near-limit") : result("check", "critical");
+}
+function afterCheck(kind, idle, totalMB, config = defaults()) {
+  const enough = idle && idle.idleMB >= Math.max(config.idleMinMB, totalMB * config.idleMinPct / 100);
+  if (enough) return "clean";
+  return kind === "before-job" ? "none" : "remind";
+}
+function allowReminder(state, session, now, config = defaults()) {
+  const last = state.sessions?.[session]?.lastWarn ?? 0;
+  if (now - last < config.repeatMinutes * 6e4) return { allowed: false, state };
   const sessions = {};
   for (const [id, s] of Object.entries(state.sessions ?? {})) if (now - s.lastWarn < 864e5) sessions[id] = s;
   sessions[session] = { lastWarn: now };
-  next.sessions = sessions;
-  return { action: "remind", kind: recentClean ? "did-not-hold" : "low", state: next };
+  return { allowed: true, state: { ...state, sessions } };
 }
 var gb = (mb) => `${(mb / 1024).toFixed(1)} GB`;
-function describe(kind, { beforeMB, afterMB, availMB, totalMB, minutesSinceClean, top, setupProblems, hint }) {
+function describe(kind, { beforeMB, afterMB, availMB, totalMB, minutesSinceClean, idle, setupProblems, hint }) {
   const of = (mb) => `${gb(mb)} of ${gb(totalMB)} (${Math.round(mb / totalMB * 100)}%)`;
-  const topText = top?.length ? ` Largest processes: ${top.join(", ")}.` : "";
+  const idleText = idle?.topIdle?.length ? ` Idle processes held ${gb(idle.idleMB)} (${idle.topIdle.join(", ")}).` : "";
+  const busyText = idle ? ` Programs actively using memory hold ${gb(idle.activeMB)}; that is normal while they work.` : "";
   switch (kind) {
     case "before-job":
     case "critical":
     case "after-oom": {
       const opening = { "before-job": "before this step", critical: "because memory was critically low", "after-oom": "after this out-of-memory failure" }[kind];
-      const close = kind === "after-oom" ? "Retrying the failed step once is reasonable if it now fits." : "Freed memory tends to fill again within minutes under load, so start what you need now and avoid adding more parallel work than fits.";
-      return `memreduct cleaned RAM ${opening}: available went from ${gb(beforeMB)} to ${of(afterMB)}. ${close}`;
+      const close = kind === "after-oom" ? " Retrying the failed step once is reasonable if it now fits." : "";
+      return `memreduct freed RAM held by idle processes ${opening}: available went from ${gb(beforeMB)} to ${of(afterMB)}.${close}`;
     }
     case "no-gain":
-      return `memreduct ran a clean, but available RAM went from ${gb(beforeMB)} to ${of(afterMB)}: the memory is in active use, so cleaning can't free it. Lower parallelism, wait for running jobs, or tell the user what is using the memory.`;
-    case "low":
-      return `Available RAM is ${of(availMB)}.${topText} The memreduct clean_memory tool can free some of it now; if the next steps need memory, use it before starting them.`;
-    case "oom-did-not-hold":
-      return `This failure looks like out-of-memory. A clean ran ${minutesSinceClean} min ago and available RAM is now ${of(availMB)}, so another clean is unlikely to add much.${topText} Retry once if the step should fit now; otherwise lower parallelism, wait for running jobs, or tell the user what is using the memory.`;
-    case "did-not-hold":
-      return `Available RAM is ${of(availMB)}, and a clean ${minutesSinceClean} min ago did not hold, so another clean is unlikely to help.${topText} Options: wait for running jobs to finish, lower parallelism, or tell the user what is using the memory.`;
+      return `memreduct ran a clean, but available RAM went from ${gb(beforeMB)} to ${of(afterMB)}: the memory is in active use, so cleaning can't free it. If the next steps need more, lower parallelism or wait for running jobs.`;
+    case "critical-active":
+      return `Available RAM is ${of(availMB)}, and little of it is held by idle processes, so cleaning would not help.${busyText} If the next steps need more memory, lower parallelism or wait for running jobs to finish; tell the user if something unexpected is using it.`;
+    case "near-limit":
+      return `Available RAM is ${of(availMB)}. A clean ${minutesSinceClean} min ago did not last, so the memory is in active use and another clean would not help. If the next steps need more, lower parallelism or wait for running jobs to finish.`;
+    case "oom-active":
+    case "oom-recent":
+      return `This failure looks like out-of-memory, and available RAM is ${of(availMB)}, mostly in active use, so a clean would not help.${busyText} Retry once with lower parallelism, or wait for running jobs to finish.`;
     case "cannot-clean":
       return `Available RAM is ${of(availMB)}, but memreduct could not clean: ${setupProblems?.join(" ") || hint || "another clean is in progress."}`;
     default:
@@ -377,6 +401,7 @@ function describe(kind, { beforeMB, afterMB, availMB, totalMB, minutesSinceClean
 
 // src/hook.js
 var MEANINGFUL_GAIN_MB = 300;
+var MINUTE = 6e4;
 var readStdin = () => new Promise((resolve) => {
   let data = "";
   process.stdin.setEncoding("utf8");
@@ -386,20 +411,26 @@ var readStdin = () => new Promise((resolve) => {
   process.stdin.on("end", () => resolve(data));
   process.stdin.on("error", () => resolve(""));
 });
-async function largestProcesses() {
-  try {
-    const { topProcesses } = await memoryStatus();
-    return topProcesses.slice(0, 3).map((p) => `${p.name} ${(p.workingSetMB / 1024).toFixed(1)} GB`);
-  } catch {
-    return [];
-  }
-}
 function respond(event, context, userNote) {
   process.stdout.write(JSON.stringify({
     hookSpecificOutput: { hookEventName: event, additionalContext: context },
     ...userNote ? { systemMessage: userNote } : {}
   }));
 }
+function remind(event, session, kind, details) {
+  let allowed = false;
+  updateState((s) => {
+    const r = allowReminder(s, session, Date.now());
+    allowed = r.allowed;
+    Object.assign(s, r.state);
+  });
+  if (!allowed) return;
+  logEvent({ event, session, availMB: details.availMB, kind, action: "remind" });
+  respond(event, describe(kind, details));
+}
+var backOff = (minutes) => updateState((s) => {
+  s.backoffUntil = Date.now() + minutes * MINUTE;
+});
 async function main() {
   if (process.platform !== "win32" || process.env.MEMREDUCT_MCP_HOOKS === "off") return;
   const input = JSON.parse(await readStdin() || "{}");
@@ -413,22 +444,29 @@ async function main() {
   const result = decide({ event, toolName, toolInput: input.tool_input, error: input.error, availMB, totalMB, now, session, state });
   if (result.state !== state) writeState(result.state);
   if (result.action === "none") return;
-  const log = { event, tool: toolName, session, availMB, totalMB, kind: result.kind };
-  const minutesSinceClean = Math.max(1, Math.round((now - (state.lastClean ?? 0)) / 6e4));
-  if (result.action === "clean") {
-    const clean = await performClean(`hook:${result.kind}`);
-    logEvent({ ...log, action: "clean", status: clean.status, beforeMB: clean.beforeMB, afterMB: clean.afterMB, reported: clean.memreductReported });
-    if (clean.status === "cleaned") {
-      const gained = clean.afterMB - clean.beforeMB >= MEANINGFUL_GAIN_MB;
-      const text = describe(gained ? result.kind : "no-gain", { ...clean, totalMB });
-      respond(event, text, text);
-    } else if (clean.status === "not-ready" || clean.status === "unconfirmed") {
-      respond(event, describe("cannot-clean", { availMB, totalMB, setupProblems: clean.setup?.problems, hint: clean.hint }));
-    }
+  const minutesSinceClean = Math.max(1, Math.round((now - (state.lastClean ?? 0)) / MINUTE));
+  if (result.action === "remind") {
+    remind(event, session, result.kind, { availMB, totalMB, minutesSinceClean });
     return;
   }
-  logEvent({ ...log, action: "remind" });
-  const top = await largestProcesses();
-  respond(event, describe(result.kind, { availMB, totalMB, minutesSinceClean, top }));
+  const idle = await estimateIdle();
+  const next = afterCheck(result.kind, idle, totalMB);
+  if (next === "none") return;
+  if (next === "remind") {
+    remind(event, session, result.kind === "after-oom" ? "oom-active" : "critical-active", { availMB, totalMB, idle });
+    return;
+  }
+  const clean = await performClean(`hook:${result.kind}`);
+  if (clean.status === "busy" || clean.status === "cooldown") return;
+  logEvent({ event, tool: toolName, session, availMB, totalMB, kind: result.kind, idleMB: idle?.idleMB, action: "clean", status: clean.status, beforeMB: clean.beforeMB, afterMB: clean.afterMB, reported: clean.memreductReported });
+  if (clean.status === "cleaned") {
+    const gained = clean.afterMB - clean.beforeMB >= MEANINGFUL_GAIN_MB;
+    if (!gained) backOff(30);
+    const text = describe(gained ? result.kind : "no-gain", { ...clean, totalMB, idle });
+    respond(event, text, text);
+  } else {
+    backOff(clean.status === "not-ready" ? 60 : 10);
+    respond(event, describe("cannot-clean", { availMB, totalMB, setupProblems: clean.setup?.problems, hint: clean.hint }));
+  }
 }
 main().catch((error) => logEvent({ action: "error", message: String(error?.message ?? error) }));

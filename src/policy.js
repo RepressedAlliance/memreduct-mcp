@@ -1,10 +1,10 @@
 // Decides what a hook does, from the event and the memory figures. No I/O, so it can be tested.
 //
-// 1. When memory is needed: before work that adds load, or after an out-of-memory failure,
-//    clean right away. Measured gains fade within minutes under load, so the moment just
-//    before the job is the one that counts.
-// 2. When memory is low: tell the agent at its next step, and clean at the critical level.
-// 3. When a recent clean did not hold, say so instead of cleaning again.
+// High memory use is fine while the PC is doing real work, and cleaning memory that is in
+// active use only makes programs read it back within minutes. So a hook cleans only when
+// memory is about to be needed (heavy work starting, critically low, an out-of-memory
+// failure) AND idle processes hold enough of it for a clean to last. Otherwise it stays out
+// of the way, and at the critical level tells the agent that the memory is in use.
 
 const num = (name, fallback) => {
   const v = Number(process.env[name]);
@@ -12,14 +12,13 @@ const num = (name, fallback) => {
 };
 
 export const defaults = () => ({
-  needPct: num('MEMREDUCT_MCP_NEED_PCT', 25), // clean before heavy work below this
-  warnPct: num('MEMREDUCT_MCP_WARN_PCT', 15), // remind the agent below this
-  criticalPct: num('MEMREDUCT_MCP_CRITICAL_PCT', 6), // clean at the next step below this
-  rearmPct: num('MEMREDUCT_MCP_REARM_PCT', 25), // remind again only after recovering above this
-  repeatMinutes: 15, // or after this long, if memory stays low
-  holdMinutes: 5, // low again within this long after a clean: the clean did not hold
-  debounceSeconds: 30, // available RAM swings by gigabytes in seconds; ignore brief dips
-  observationGapMinutes: 5, // a low reading this old says nothing about now
+  needPct: num('MEMREDUCT_MCP_NEED_PCT', 25), // before heavy work below this, consider a clean
+  criticalPct: num('MEMREDUCT_MCP_CRITICAL_PCT', 6), // at any step below this, consider a clean
+  idleMinPct: num('MEMREDUCT_MCP_IDLE_MIN_PCT', 6), // clean only if idle processes hold this much
+  idleMinMB: 800,
+  holdMinutes: 5, // no second clean this soon
+  backoffMinutes: 30, // after a clean that didn't hold or freed nothing
+  repeatMinutes: 15, // reminders per session at most this often
 });
 
 const HEAVY_TOOLS = /^(Agent|Task|Workflow)$|^mcp__.*start_process$/;
@@ -57,74 +56,79 @@ export function isMemoryError(text) {
 }
 
 /**
- * Returns { action: 'none' | 'clean' | 'remind', kind, state }, where state is the updated
- * shared state (the same object when nothing changed).
+ * First step. Returns { action: 'none' | 'check' | 'remind', kind, state }. 'check' means:
+ * measure idle memory, then call afterCheck. state is the updated shared state (the same
+ * object when nothing changed).
  */
 export function decide({ event, toolName, toolInput, error, availMB, totalMB, now, session, state }, config = defaults()) {
   const pct = (availMB / totalMB) * 100;
-  const recentClean = now - (state.lastClean ?? 0) < config.holdMinutes * 60000;
-  const none = (next = state) => ({ action: 'none', state: next });
+  let next = state;
+
+  // Did the last clean hold? Checked once, 2 to 15 minutes after it.
+  const sinceClean = now - (state.lastClean ?? 0);
+  if (state.lastClean && state.heldChecked !== state.lastClean && sinceClean >= 2 * 60000 && sinceClean <= 15 * 60000
+      && Number.isFinite(state.beforeMB) && Number.isFinite(state.afterMB)) {
+    const kept = availMB - state.beforeMB;
+    const gained = state.afterMB - state.beforeMB;
+    next = { ...state, heldChecked: state.lastClean };
+    if (gained > 0 && kept < gained * 0.3) next.backoffUntil = now + config.backoffMinutes * 60000;
+  }
+
+  const blocked = sinceClean < config.holdMinutes * 60000 || now < (next.backoffUntil ?? 0);
+  const result = (action, kind) => ({ action, kind, state: next });
 
   if (event === 'PostToolUseFailure') {
-    if (!isMemoryError(error)) return none();
-    return recentClean ? { action: 'remind', kind: 'oom-did-not-hold', state } : { action: 'clean', kind: 'after-oom', state };
+    if (!isMemoryError(error)) return result('none');
+    return blocked ? result('remind', 'oom-recent') : result('check', 'after-oom');
   }
-
   if (event === 'PreToolUse') {
-    if (!isHeavy(toolName, toolInput) || pct >= config.needPct) return none();
-    if (!recentClean) return { action: 'clean', kind: 'before-job', state };
-    // Already cleaned and still short: fall through to the rate-limited reminder below.
-    if (pct >= config.warnPct) return none();
-  } else if (pct < config.criticalPct && !recentClean) {
-    return { action: 'clean', kind: 'critical', state };
+    if (!isHeavy(toolName, toolInput) || pct >= config.needPct || blocked) return result('none');
+    return result('check', 'before-job');
   }
+  if (pct >= config.criticalPct) return result('none');
+  return blocked ? result('remind', 'near-limit') : result('check', 'critical');
+}
 
-  // Reminder state: a reminder per session, again after recovery or after repeatMinutes.
-  if (pct >= config.warnPct) {
-    if (!state.lowSince && (pct < config.rearmPct || state.recovered)) return none();
-    const next = { ...state, lastLowAt: undefined, lowSince: undefined };
-    if (pct >= config.rearmPct) { next.recovered = true; next.rearmAt = now; }
-    return none(next);
-  }
-  const lastObservation = state.lastLowAt ?? 0;
-  const lowSince = state.lowSince && now - lastObservation < config.observationGapMinutes * 60000 ? state.lowSince : now;
-  const next = { ...state, lowSince, lastLowAt: now, recovered: false };
-  const urgent = pct < config.criticalPct || event === 'PreToolUse';
-  if (!urgent && now - lowSince < config.debounceSeconds * 1000) return none(next);
+/** Second step, once idle memory is measured. Returns 'clean', 'remind' or 'none'. */
+export function afterCheck(kind, idle, totalMB, config = defaults()) {
+  const enough = idle && idle.idleMB >= Math.max(config.idleMinMB, (totalMB * config.idleMinPct) / 100);
+  if (enough) return 'clean';
+  return kind === 'before-job' ? 'none' : 'remind';
+}
 
-  const lastWarn = state.sessions?.[session]?.lastWarn ?? 0;
-  const armed = lastWarn < (state.rearmAt ?? 0);
-  if (!armed && lastWarn && now - lastWarn < config.repeatMinutes * 60000) return none(next);
+/** Rate-limits reminders per session. Returns { allowed, state }. */
+export function allowReminder(state, session, now, config = defaults()) {
+  const last = state.sessions?.[session]?.lastWarn ?? 0;
+  if (now - last < config.repeatMinutes * 60000) return { allowed: false, state };
   const sessions = {};
   for (const [id, s] of Object.entries(state.sessions ?? {})) if (now - s.lastWarn < 86400000) sessions[id] = s;
   sessions[session] = { lastWarn: now };
-  next.sessions = sessions;
-  return { action: 'remind', kind: recentClean ? 'did-not-hold' : 'low', state: next };
+  return { allowed: true, state: { ...state, sessions } };
 }
 
 const gb = (mb) => `${(mb / 1024).toFixed(1)} GB`;
 
-export function describe(kind, { beforeMB, afterMB, availMB, totalMB, minutesSinceClean, top, setupProblems, hint }) {
+export function describe(kind, { beforeMB, afterMB, availMB, totalMB, minutesSinceClean, idle, setupProblems, hint }) {
   const of = (mb) => `${gb(mb)} of ${gb(totalMB)} (${Math.round((mb / totalMB) * 100)}%)`;
-  const topText = top?.length ? ` Largest processes: ${top.join(', ')}.` : '';
+  const idleText = idle?.topIdle?.length ? ` Idle processes held ${gb(idle.idleMB)} (${idle.topIdle.join(', ')}).` : '';
+  const busyText = idle ? ` Programs actively using memory hold ${gb(idle.activeMB)}; that is normal while they work.` : '';
   switch (kind) {
     case 'before-job':
     case 'critical':
     case 'after-oom': {
       const opening = { 'before-job': 'before this step', critical: 'because memory was critically low', 'after-oom': 'after this out-of-memory failure' }[kind];
-      const close = kind === 'after-oom'
-        ? 'Retrying the failed step once is reasonable if it now fits.'
-        : 'Freed memory tends to fill again within minutes under load, so start what you need now and avoid adding more parallel work than fits.';
-      return `memreduct cleaned RAM ${opening}: available went from ${gb(beforeMB)} to ${of(afterMB)}. ${close}`;
+      const close = kind === 'after-oom' ? ' Retrying the failed step once is reasonable if it now fits.' : '';
+      return `memreduct freed RAM held by idle processes ${opening}: available went from ${gb(beforeMB)} to ${of(afterMB)}.${close}`;
     }
     case 'no-gain':
-      return `memreduct ran a clean, but available RAM went from ${gb(beforeMB)} to ${of(afterMB)}: the memory is in active use, so cleaning can't free it. Lower parallelism, wait for running jobs, or tell the user what is using the memory.`;
-    case 'low':
-      return `Available RAM is ${of(availMB)}.${topText} The memreduct clean_memory tool can free some of it now; if the next steps need memory, use it before starting them.`;
-    case 'oom-did-not-hold':
-      return `This failure looks like out-of-memory. A clean ran ${minutesSinceClean} min ago and available RAM is now ${of(availMB)}, so another clean is unlikely to add much.${topText} Retry once if the step should fit now; otherwise lower parallelism, wait for running jobs, or tell the user what is using the memory.`;
-    case 'did-not-hold':
-      return `Available RAM is ${of(availMB)}, and a clean ${minutesSinceClean} min ago did not hold, so another clean is unlikely to help.${topText} Options: wait for running jobs to finish, lower parallelism, or tell the user what is using the memory.`;
+      return `memreduct ran a clean, but available RAM went from ${gb(beforeMB)} to ${of(afterMB)}: the memory is in active use, so cleaning can't free it. If the next steps need more, lower parallelism or wait for running jobs.`;
+    case 'critical-active':
+      return `Available RAM is ${of(availMB)}, and little of it is held by idle processes, so cleaning would not help.${busyText} If the next steps need more memory, lower parallelism or wait for running jobs to finish; tell the user if something unexpected is using it.`;
+    case 'near-limit':
+      return `Available RAM is ${of(availMB)}. A clean ${minutesSinceClean} min ago did not last, so the memory is in active use and another clean would not help. If the next steps need more, lower parallelism or wait for running jobs to finish.`;
+    case 'oom-active':
+    case 'oom-recent':
+      return `This failure looks like out-of-memory, and available RAM is ${of(availMB)}, mostly in active use, so a clean would not help.${busyText} Retry once with lower parallelism, or wait for running jobs to finish.`;
     case 'cannot-clean':
       return `Available RAM is ${of(availMB)}, but memreduct could not clean: ${setupProblems?.join(' ') || hint || 'another clean is in progress.'}`;
     default:
