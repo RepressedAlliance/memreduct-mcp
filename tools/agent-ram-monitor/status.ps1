@@ -35,7 +35,13 @@ foreach ($file in Get-ChildItem -LiteralPath $DataDir -Filter '*.jsonl' -ErrorAc
 }
 $errorsPath = Join-Path $DataDir 'errors.log'
 $recentErrors = @()
-if (Test-Path -LiteralPath $errorsPath) { $recentErrors = @(Get-Content -LiteralPath $errorsPath | Where-Object { $_ -match '^(\S+)' -and [datetime]$Matches[1] -ge $since }) }
+# Error messages can span lines; only lines that start with a timestamp count.
+if (Test-Path -LiteralPath $errorsPath) {
+  $recentErrors = @(Get-Content -LiteralPath $errorsPath | Where-Object {
+    $t = [datetime]::MinValue
+    $_ -match '^(\S+)' -and [datetime]::TryParse($Matches[1], [ref]$t) -and $t -ge $since
+  })
+}
 if ($recentErrors.Count -gt 0) { $problems.Add("$($recentErrors.Count) errors in the last 24 h (see $errorsPath).") }
 
 $monitorLine = 'NOT running'

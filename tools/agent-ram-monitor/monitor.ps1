@@ -14,10 +14,18 @@ param(
   # Optional: another tool's record of its own hotkey cleans (a JSON file it rewrites on
   # every clean), so those cleans are attributed to it instead of "user or other program".
   [string]$OtherToolStateFile = '',
-  [string]$OtherToolName = 'other tool'
+  [string]$OtherToolName = 'other tool',
+  # Idle release: when nobody has touched the keyboard or mouse for IdleMinutes, the CPU is
+  # mostly idle and available RAM is under IdleAvailPct, press Mem Reduct's clean hotkey once.
+  # High memory use while you work is fine; memory held while you are away is what to free.
+  [switch]$NoIdleRelease,
+  [int]$IdleMinutes = 10,
+  [int]$IdleAvailPct = 25,
+  [int]$IdleCpuPct = 25,
+  [int]$IdleQuietMinutes = 30  # no idle release within this long after any clean
 )
 $ErrorActionPreference = 'Stop'
-$Version = 1
+$Version = 2
 $FollowUpMinutes = 2, 5, 15
 
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
@@ -137,9 +145,127 @@ function Get-LastReduct {
   if ($m.Success) { [long]$m.Groups[1].Value } else { $null }
 }
 
+# Only the end of the log: it grows to megabytes, and it is read every few seconds.
+function Read-Utf16Tail([string]$Path, [int]$Bytes = 131072) {
+  $fs = [IO.FileStream]::new($Path, 'Open', 'Read', 'ReadWrite, Delete')
+  try {
+    $start = [math]::Max(0, $fs.Length - $Bytes); $start -= $start % 2
+    [void]$fs.Seek($start, 'Begin')
+    $buf = [byte[]]::new($fs.Length - $start); $read = 0
+    while ($read -lt $buf.Length) { $n = $fs.Read($buf, $read, $buf.Length - $read); if ($n -le 0) { break }; $read += $n }
+  } finally { $fs.Dispose() }
+  $text = [Text.Encoding]::Unicode.GetString($buf, 0, $read)
+  if ($start -gt 0) { $text = $text.Substring([math]::Max(0, $text.IndexOf("`n") + 1)) }  # drop the cut first line
+  $text
+}
+
 function Get-CleanLines {
   if (-not (Test-Path -LiteralPath $logPath)) { return @() }
-  @((Read-Utf16 $logPath) -split "`r?`n" | Where-Object { $_ -like '"Info",*Cleanup (*' })
+  # Complete lines only: a line Mem Reduct is still writing would end without its quote.
+  @((Read-Utf16Tail $logPath) -split "`r?`n" | Where-Object { $_ -like '"Info",*Cleanup (*"' })
+}
+
+# --- Idle release ------------------------------------------------------------------
+$memreductStateFile = Join-Path (Split-Path $DataDir) 'state.json'
+
+function Get-HotkeyKeys {
+  $ini = Read-Utf16 $iniPath
+  if ($ini -notmatch '(?m)^HotkeyCleanEnable=true') { return $null }
+  $m = [regex]::Match($ini, '(?m)^HotkeyClean=(\d+)')
+  $v = 0x0270; if ($m.Success) { $v = [int]$m.Groups[1].Value }
+  $vk = $v -band 0xFF; $f = ($v -shr 8) -band 0xFF
+  $key = $null
+  if ($vk -ge 0x70 -and $vk -le 0x87) { $key = '{F' + ($vk - 0x6F) + '}' }
+  elseif (($vk -ge 0x30 -and $vk -le 0x39) -or ($vk -ge 0x41 -and $vk -le 0x5A)) { $key = ([string][char]$vk).ToLower() }
+  if (-not $key) { return $null }
+  $s = ''; if ($f -band 2) { $s += '^' }; if ($f -band 4) { $s += '%' }; if ($f -band 1) { $s += '+' }
+  $s + $key
+}
+
+# Same state file memreduct-mcp uses, so its cooldown applies and the clean is attributed.
+function Set-PressState([string]$By, [int]$BeforeMB) {
+  $state = @{}
+  try {
+    $old = Get-Content -LiteralPath $memreductStateFile -Raw | ConvertFrom-Json
+    foreach ($p in $old.PSObject.Properties) { $state[$p.Name] = $p.Value }
+  } catch { }
+  $ms = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  $state.pressAt = $ms; $state.by = $By; $state.lastClean = $ms; $state.beforeMB = $BeforeMB
+  [IO.File]::WriteAllText($memreductStateFile, ($state | ConvertTo-Json -Depth 6 -Compress), $utf8)
+}
+
+$idleRelease = -not $NoIdleRelease
+$idlePress = $null
+$idleBackoffUntil = [datetime]::MinValue
+$cpuHistory = [System.Collections.Generic.List[double]]::new()
+if ($idleRelease) {
+  try {
+    Add-Type -Namespace MemReductMonitor -Name Input -MemberDefinition @'
+[StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+[DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+public static double IdleSeconds() {
+  LASTINPUTINFO i = new LASTINPUTINFO(); i.cbSize = (uint)Marshal.SizeOf(i);
+  if (!GetLastInputInfo(ref i)) return 0;
+  return unchecked((uint)Environment.TickCount - i.dwTime) / 1000.0;
+}
+'@
+    Add-Type -AssemblyName System.Windows.Forms
+    $cpuCounter = [System.Diagnostics.PerformanceCounter]::new('Processor', '% Processor Time', '_Total')
+    [void]$cpuCounter.NextValue()
+  } catch {
+    $idleRelease = $false
+    Write-ErrorLog "idle release disabled: $($_.Exception.Message)"
+  }
+}
+
+function Invoke-IdleRelease($sample) {
+  $idleSec = [MemReductMonitor.Input]::IdleSeconds()
+  $cpu = 100; if ($cpuHistory.Count -ge 2) { $cpu = ($cpuHistory | Measure-Object -Average).Average }
+  $availPct = 100 * $sample.availableMB / $totalMB
+  if ($idleSec -lt $IdleMinutes * 60 -or $cpu -ge $IdleCpuPct -or $availPct -ge $IdleAvailPct) { return }
+  if ($script:idlePress -or (Get-Date) -lt $script:idleBackoffUntil) { return }
+  $last = Get-LastReduct
+  if ($last -and ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $last) -lt $IdleQuietMinutes * 60) { return }
+  $keys = Get-HotkeyKeys
+  if (-not $keys) { return }
+  Set-PressState 'idle-release' $sample.availableMB
+  $sent = $true
+  try { [System.Windows.Forms.SendKeys]::SendWait($keys) } catch { $sent = $false }  # fails on a locked screen
+  $script:idlePress = @{ at = Get-Date; beforeMB = $sample.availableMB; reduct = $last; fallbackTried = -not $sent; resolvedAt = $null; afterMB = $null }
+  Append-Record 'monitor' @{ event = 'idle-release'; idleSeconds = [int]$idleSec; cpuPct = [math]::Round($cpu); availableMB = $sample.availableMB; sent = $sent }
+  if (-not $sent) { Invoke-IdleFallback }
+}
+
+# A locked screen blocks key presses; resource-care's on-demand task cleans without them.
+function Invoke-IdleFallback {
+  $task = Get-ScheduledTask -TaskName 'ResourceCare-MemReduct-Clean' -ErrorAction SilentlyContinue
+  if (-not $task) { return }
+  Set-PressState 'idle-release' $script:idlePress.beforeMB
+  Start-ScheduledTask -TaskName 'ResourceCare-MemReduct-Clean'
+  $script:idlePress.fallbackTried = $true
+  $script:idlePress.at = Get-Date
+  Append-Record 'monitor' @{ event = 'idle-release-fallback' }
+}
+
+# Each poll: did Mem Reduct clean, and five minutes later, did the freed memory stay free?
+function Update-IdleRelease($availableMB) {
+  $p = $script:idlePress
+  if (-not $p) { return }
+  $age = ((Get-Date) - $p.at).TotalSeconds
+  if (-not $p.resolvedAt) {
+    if ((Get-LastReduct) -ne $p.reduct) { $p.resolvedAt = Get-Date; $p.afterMB = $availableMB; return }
+    if ($age -lt 60) { return }
+    if (-not $p.fallbackTried) { Invoke-IdleFallback; return }
+    Append-Record 'monitor' @{ event = 'idle-release-unconfirmed' }
+    $script:idleBackoffUntil = (Get-Date).AddMinutes(60); $script:idlePress = $null
+    return
+  }
+  if (((Get-Date) - $p.resolvedAt).TotalMinutes -lt 5) { return }
+  $gained = $p.afterMB - $p.beforeMB; $kept = $availableMB - $p.beforeMB
+  $held = $gained -le 0 -or $kept -ge 0.3 * $gained
+  Append-Record 'monitor' @{ event = 'idle-release-result'; beforeMB = $p.beforeMB; afterMB = $p.afterMB; after5MinMB = $availableMB; held = $held }
+  if (-not $held) { $script:idleBackoffUntil = (Get-Date).AddMinutes(120) }
+  $script:idlePress = $null
 }
 
 # Which tool pressed the hotkey: memreduct-mcp records its last clean in a state file
@@ -198,7 +324,7 @@ $fullHistory = [System.Collections.Generic.List[object]]::new()
 $quickHistory = [System.Collections.Generic.List[object]]::new()
 $lastPollAt = Get-Date
 $lastReduct = Get-LastReduct
-$cleanLineCount = (Get-CleanLines).Count
+$lastCleanLine = Get-CleanLines | Select-Object -Last 1
 $errorCount = 0
 Append-Record 'monitor' @{ event = 'start'; version = $Version; pid = $PID; sampleSeconds = $SampleSeconds }
 
@@ -222,16 +348,25 @@ while ($true) {
 
     # Clean detection every few seconds, so the "before" figures are close to the clean.
     $reduct = Get-LastReduct
+    # New lines are the ones after the last line already seen. If that line is gone (log
+    # trimmed), skip rather than count the whole log again: counting by line totals did that
+    # whenever a half-written line made the total dip, and inflated busy days twofold.
     $lines = Get-CleanLines
-    if ($lines.Count -lt $cleanLineCount) { $cleanLineCount = 0 }  # log was cleared or rotated
-    $newLines = @($lines | Select-Object -Skip $cleanLineCount)
-    $cleanLineCount = $lines.Count
+    $newLines = @()
+    if ($lines.Count -gt 0) {
+      $seen = -1
+      if ($lastCleanLine) { for ($i = $lines.Count - 1; $i -ge 0; $i--) { if ($lines[$i] -eq $lastCleanLine) { $seen = $i; break } } }
+      if ($seen -ge 0) { $newLines = @($lines | Select-Object -Skip ($seen + 1)) }
+      elseif (-not $lastCleanLine) { $newLines = @($lines | Select-Object -Last 1) }
+      $lastCleanLine = $lines[-1]
+    }
     if ($newLines.Count -eq 0 -and $reduct -and $reduct -ne $lastReduct) {
       # Clean without a log line (result log off): record it with what we know.
       $newLines = @('"Info","","Cleanup (unknown)","","",""')
     }
     if ($reduct) { $lastReduct = $reduct }
     $quick = Get-SystemMemory
+    if ($idleRelease) { Update-IdleRelease $quick.availableMB }
     $quickHistory.Add([pscustomobject]@{ at = Get-Date; mem = $quick })
     while ($quickHistory.Count -gt 0 -and ((Get-Date) - $quickHistory[0].at).TotalSeconds -gt 300) { $quickHistory.RemoveAt(0) }
     if ($newLines.Count -gt 0) {
@@ -277,7 +412,15 @@ while ($true) {
       $full = Get-FullSample
       $fullHistory.Add([pscustomobject]@{ at = $lastSample; sample = $full })
       while ($fullHistory.Count -gt 5) { $fullHistory.RemoveAt(0) }
-      Append-Record 'sample' @{ sample = $full }
+      $sampleRecord = @{ sample = $full }
+      if ($idleRelease) {
+        $cpuHistory.Add([double]$cpuCounter.NextValue())  # average since the previous sample
+        while ($cpuHistory.Count -gt 2) { $cpuHistory.RemoveAt(0) }
+        $sampleRecord.cpuPct = [math]::Round($cpuHistory[-1])
+        $sampleRecord.userIdleSeconds = [int][MemReductMonitor.Input]::IdleSeconds()
+      }
+      Append-Record 'sample' $sampleRecord
+      if ($idleRelease) { Invoke-IdleRelease $full }
       $self = Get-Process -Id $PID
       [ordered]@{
         version = $Version; pid = $PID; started = $started.ToString('o'); lastSample = $lastSample.ToString('o')
