@@ -7,12 +7,12 @@
     "url": "https://github.com/RepressedAlliance/memreduct-mcp",
     "source": "github"
   },
-  "version": "0.1.1",
+  "version": "0.3.1",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "memreduct-mcp",
-      "version": "0.1.1",
+      "version": "0.3.1",
       "transport": {
         "type": "stdio"
       },
@@ -26,9 +26,9 @@
     },
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/RepressedAlliance/memreduct-mcp/releases/download/v0.1.1/memreduct-mcp.mcpb",
-      "version": "0.1.1",
-      "fileSha256": "27b34614e559d7e8f35e6490c046ea299463b36482e58eff87d6afa125a28fd3",
+      "identifier": "https://github.com/RepressedAlliance/memreduct-mcp/releases/download/v0.3.1/memreduct-mcp.mcpb",
+      "version": "0.3.1",
+      "fileSha256": "19751d8b87bc5e72ee726e745b5a9671d972f433410960226711df30c7a632d5",
       "transport": {
         "type": "stdio"
       }
