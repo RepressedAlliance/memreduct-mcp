@@ -1,5 +1,7 @@
 # memreduct-mcp
 
+[![memreduct-mcp MCP server](https://glama.ai/mcp/servers/RepressedAlliance/memreduct-mcp/badges/score.svg)](https://glama.ai/mcp/servers/RepressedAlliance/memreduct-mcp)
+
 Let AI agents (Claude Code, Codex, Cursor, Claude Desktop…) free RAM on Windows with **your own [Mem Reduct](https://github.com/henrypp/memreduct)**, so a model, render or build that needs memory right now can get it, without admin prompts and without dialogs to click away.
 
 [中文说明](README.zh-CN.md)

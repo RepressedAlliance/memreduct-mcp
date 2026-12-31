@@ -1,5 +1,7 @@
 # memreduct-mcp
 
+[![memreduct-mcp MCP server](https://glama.ai/mcp/servers/RepressedAlliance/memreduct-mcp/badges/score.svg)](https://glama.ai/mcp/servers/RepressedAlliance/memreduct-mcp)
+
 让 AI Agent（Claude Code、Codex、Cursor、Claude Desktop 等）在 Windows 上用**你自己的 [Mem Reduct](https://github.com/henrypp/memreduct)** 腾内存。模型、渲染、编译等任务马上要用内存时，Agent 可以自己清理，不弹管理员确认，也不留需要点掉的对话框。
 
 ## 为什么做这个

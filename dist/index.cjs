@@ -17311,28 +17311,39 @@ async function memoryStatus() {
 }
 
 // src/index.js
-var VERSION = "0.3.0";
-var NOTE = "Cleaning frees physical RAM for a while (working sets, standby and modified lists). Programs read trimmed pages back when they use them, so it does not make the PC faster in general. Use it right before a memory-hungry task, not as routine maintenance.";
+var VERSION = "0.3.1";
+var NOTE = "Cleaning lasts when idle processes held the memory. Programs that are working read theirs straight back, so it does not make the PC faster in general.";
 var tools = [
   {
     name: "memory_status",
-    description: "Report total, available and committed RAM and the processes using the most memory. Read-only.",
-    inputSchema: { type: "object", properties: {} }
+    title: "Memory status",
+    description: "Report how much RAM this Windows PC has free right now, and what is using it. Returns totalMB, availableMB, commitUsedMB, commitLimitMB and topProcesses (the 8 largest, with name, pid and workingSetMB). Read-only, takes a few seconds, safe to call at any time. Use it before starting a memory-hungry job to see whether the job fits, or after a slowdown or out-of-memory error to see what holds the memory. It frees nothing: use clean_memory for that. To find out why a clean does not work, use memreduct_setup_check.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, openWorldHint: false }
   },
   {
     name: "clean_memory",
-    description: `Free RAM with the user's running Mem Reduct (via its clean hotkey; no admin prompt). Returns available RAM before and after. Call it yourself, without asking, before starting a memory-hungry job when available RAM is short, and after an out-of-memory or "low virtual memory" failure (then retry the job once). Has a ${COOLDOWN_SECONDS}-second cooldown. ${NOTE}`,
+    title: "Free RAM with Mem Reduct",
+    description: `Free physical RAM now by pressing the clean hotkey of the Mem Reduct app the user already runs. No admin prompt, no dialog; closes no program and deletes no file. Call it yourself, without asking, before starting a memory-hungry job (build, render, model inference, many parallel agents) that does not fit in available RAM, or once after an out-of-memory or "low virtual memory" failure, then retry the job once. Do not call it on a schedule, or just because memory use is high: memory in active use is read back within minutes. Side effect: every program's working set is trimmed and the file cache is dropped, so programs may be slower for a moment. Waits up to 45 seconds for Mem Reduct to confirm; a ${COOLDOWN_SECONDS}-second cooldown is shared by all sessions. Returns cleaned, availableBeforeMB, availableAfterMB and freedMB; with needed_mb also fits. When cleaned is false, reason, hint or setup says why: relay setup problems to the user instead of retrying.`,
     inputSchema: {
       type: "object",
       properties: {
-        needed_mb: { type: "number", description: "Skip cleaning if at least this much RAM (MB) is already available." }
-      }
-    }
+        needed_mb: {
+          type: "number",
+          minimum: 0,
+          description: "RAM the next job needs, in MB (for example 6000). If that much is already available, nothing is cleaned; otherwise the result says whether the job fits after the clean. Omit it to clean regardless."
+        }
+      },
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   },
   {
     name: "memreduct_setup_check",
-    description: "Check whether Mem Reduct is installed, running and has its clean hotkey enabled, and say exactly what the user must do if not.",
-    inputSchema: { type: "object", properties: {} }
+    title: "Check the Mem Reduct setup",
+    description: "Check whether clean_memory can work on this PC: is Mem Reduct installed and running, and is its clean hotkey enabled? Returns ready, the hotkey in use, whether result logging is on, the time of the last clean, and problems, a list of exact steps for the user. Read-only; changes no setting and starts no program. Use it when clean_memory returns cleaned: false, or when the user is setting this up. It is not needed before every clean, because clean_memory runs the same check itself. For RAM figures use memory_status.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, openWorldHint: false }
   }
 ];
 async function cleanMemory({ needed_mb: needed } = {}) {
@@ -17368,6 +17379,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
 server.setRequestHandler(CallToolRequestSchema, async (req) => {
   const handler = handlers[req.params.name];
   if (!handler) return { isError: true, content: [{ type: "text", text: `Unknown tool ${req.params.name}` }] };
+  if (process.platform !== "win32") return { isError: true, content: [{ type: "text", text: "memreduct-mcp only works on Windows: it drives the Windows app Mem Reduct." }] };
   try {
     const result = await handler(req.params.arguments ?? {});
     return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
@@ -17375,10 +17387,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     return { isError: true, content: [{ type: "text", text: String(error2.message ?? error2) }] };
   }
 });
-if (process.platform !== "win32") {
-  console.error("memreduct-mcp only runs on Windows.");
-  process.exit(1);
-}
+if (process.platform !== "win32") console.error("memreduct-mcp only works on Windows; its tools will return an error here.");
 server.connect(new StdioServerTransport()).catch((error2) => {
   console.error(error2);
   process.exit(1);

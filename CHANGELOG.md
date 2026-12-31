@@ -1,6 +1,13 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+## 0.3.1 (2026-12-31)
+
+- The server starts on any system and lists its tools, so directories can inspect it; calling a tool outside Windows returns an error that says so. Before, it exited, and npm refused to install it.
+- Tool descriptions say when to use each tool and when not to, what it returns and what it changes, and carry MCP annotations.
+
+20 days with 0.3.0 on the test PC, against the 34 days before it: a clean before heavy work still had a median 1.9 GB more available five minutes later (68 MB before), 94 of 114 cleans made while the user was away held, and time under 1 GB available went from 8.8% to 5.3%. Mem Reduct's own automatic cleaning was turned off at the same time and the workload differed, so not all of that is due to the new rules.
+
+## 0.3.0 (2026-12-11)
 
 A month of hook data showed that cleaning whenever memory ran low did not help: it mostly fired during heavy work, where a median 1.3 GB gain was down to 55 MB five minutes later, and the time under 1 GB available did not drop. High memory use while the PC works is fine; memory held by idle processes is what to free.
 
@@ -11,12 +18,12 @@ A month of hook data showed that cleaning whenever memory ran low did not help: 
 - The agent RAM monitor can clean once when you're away (10 minutes without input, CPU under 25%, under 25% available), checks whether that clean lasted, and backs off for 2 hours if it didn't. It no longer double counts Mem Reduct's cleans, reads only the end of Mem Reduct's log, and records CPU use and input idle time.
 - README: turn off Mem Reduct's own automatic cleaning; with memory it can't free, it cleaned 16,549 times in one day on the test PC.
 
-## 0.2.2 (unreleased)
+## 0.2.2 (2026-11-04)
 
 - A clean under heavy memory pressure takes over 20 seconds; the wait for Mem Reduct's confirmation is now 45 seconds, so a clean that worked is no longer reported as failed.
 - A command counts as heavy work by the program it runs, so `which blender` or a search for the word `ffmpeg` no longer triggers a clean.
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-11-04)
 
 An agent with 0.1.1's instructions still never cleaned on its own in a 14-hour job, so cleaning no longer depends on the agent remembering to.
 
